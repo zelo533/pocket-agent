@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Pocket Agent</string>
+    <string name="screen_service">Pocket Agent screen control</string>
+    <string name="screen_service_about">Lets the agent read what is on the screen and tap, type and scroll for you. It acts only during a task you started, and asks first unless you chose otherwise.</string>
+</resources>

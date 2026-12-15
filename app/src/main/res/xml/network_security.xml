@@ -1,0 +1,3 @@
+<!-- Plain HTTP is needed for the engine on this phone and for servers on a home network. The app warns
+     before it sends an API key to a plain HTTP address outside the local network. -->
+<network-security-config><base-config cleartextTrafficPermitted="true" /></network-security-config>

@@ -41,6 +41,20 @@ def spec(t):
         "type": "object", "properties": {k: {"type": v} for k, v in p.items()}, "required": list(p)}}}
 
 
+def heat():
+    """Android's thermal status: 0 none, 1 light, 2 moderate, 3 severe, 4 critical."""
+    m = re.search(r"Thermal Status: (\d)", sh("dumpsys thermalservice"))
+    return int(m.group(1)) if m else 0
+
+
+def cool_down(limit, minutes=20):
+    end = time.time() + minutes * 60
+    while heat() > limit:
+        if time.time() > end:
+            raise RuntimeError("the phone did not cool down; try again later")
+        time.sleep(15)
+
+
 class Server:
     def __init__(self, name, flags, port, env=""):
         self.name, self.port = name, port
@@ -106,6 +120,7 @@ def main():
     ap.add_argument("flags", help="engine flags, paths relative to the phone folder")
     ap.add_argument("--env", default="", help="environment for the engine, e.g. A=1 B=2")
     ap.add_argument("--rounds", type=int, default=1, help="repeat the short answers; the last round is kept")
+    ap.add_argument("--max-heat", type=int, default=1, help="wait until the thermal status is at most this")
     ap.add_argument("--port", type=int, default=18777)
     ap.add_argument("--tokens", type=int, default=160)
     ap.add_argument("--long", type=int, default=2000, help="approximate tokens of the long prompt, 0 to skip")
@@ -113,20 +128,25 @@ def main():
     ap.add_argument("--refusals", help="text file, one prompt per line")
     ap.add_argument("--out")
     a = ap.parse_args()
+    cool_down(a.max_heat)
     s = Server(a.name, a.flags, a.port, a.env)
     res = {"name": a.name, "flags": a.flags, "env": a.env, "load_s": round(s.load_s, 1), "mem_before_mib": sh("awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo"),
            "speed": {}, "tools": [], "refusals": []}
     try:
         s.chat([{"role": "user", "content": "Say hi."}], 8)  # warm-up
         for n in range(a.rounds):
+            cool_down(a.max_heat)
             for k, p in SPEED.items():
+                if heat() >= 3:
+                    cool_down(a.max_heat)
                 r = s.chat([{"role": "user", "content": p}], a.tokens)
-                res["speed"][k] = {**figures(r), "text": r["choices"][0]["message"].get("content")}
+                res["speed"][k] = {**figures(r), "heat": heat(), "text": r["choices"][0]["message"].get("content")}
                 print(a.name, f"round {n + 1}", k, {x: y for x, y in res["speed"][k].items() if x != "text"}, flush=True)
         if a.long:
+            entry = a.long // 36
             words = " ".join(f"Entry {i}: sensor {i * 37 % 101} reported value {i * 7919 % 9973}." for i in range(a.long // 18))
-            r = s.chat([{"role": "user", "content": words + "\nWhat value did the sensor in entry 41 report? Number only."}], 24)
-            res["speed"]["long"] = {**figures(r), "text": r["choices"][0]["message"].get("content"), "want": str(41 * 7919 % 9973)}
+            r = s.chat([{"role": "user", "content": words + "\nWhat value did the sensor in entry " + str(entry) + " report? Number only."}], 24)
+            res["speed"]["long"] = {**figures(r), "text": r["choices"][0]["message"].get("content"), "want": str(entry * 7919 % 9973)}
             print(a.name, "long", res["speed"]["long"], flush=True)
         if not a.no_tools:
             for prompt, tool, args in TOOL_CASES:

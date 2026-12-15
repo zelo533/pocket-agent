@@ -115,7 +115,7 @@ class Agent(
 
     private suspend fun request(messages: List<Message>, emit: suspend (AgentEvent) -> Unit): StreamEvent.Done {
         val active = if (mode() == Mode.Plan) "$system\n\n$PLAN_NOTE" else system
-        val req = Request(active, messages, tools.map { it.spec }, provider.config.maxOutputTokens, thinking)
+        val req = Request(active, messages.toList(), tools.map { it.spec }, provider.config.maxOutputTokens, thinking)
         var attempt = 0
         while (true) {
             var started = false

@@ -1,10 +1,9 @@
 package pocketagent.tools
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -17,53 +16,65 @@ fun interface Shell {
 }
 
 class LocalShell(private val shell: String, private val environment: Map<String, String> = emptyMap()) : Shell {
+    /** Gives the command its own process group, so stopping it also stops what it started. */
+    private val setsid = listOf("/system/bin/setsid", "/usr/bin/setsid", "/bin/setsid").firstOrNull { File(it).canExecute() }
+
     override suspend fun run(command: String, dir: File, timeoutMs: Long): ShellResult = withContext(Dispatchers.IO) {
-        val p = ProcessBuilder(shell, "-c", command).directory(dir).redirectErrorStream(true)
+        val line = listOfNotNull(setsid, "-w".takeIf { setsid != null }, shell, "-c", "echo $$\n$command")
+        val p = ProcessBuilder(line).directory(dir).redirectErrorStream(true)
             .apply { environment().putAll(environment) }.start()
+        val output = Capture()
+        var finished = false
         try {
             p.outputStream.close()
-            coroutineScope {
-                val output = async { readCapped(p) }
-                val end = System.nanoTime() + timeoutMs * 1_000_000
-                var timedOut = false
-                while (p.isAlive) {
-                    if (System.nanoTime() > end) { timedOut = true; stop(p); break }
-                    delay(25)
-                }
-                ShellResult(output.await(), if (timedOut) -1 else p.exitValue(), timedOut)
+            val end = System.nanoTime() + timeoutMs * 1_000_000
+            val stream = p.inputStream
+            val buf = ByteArray(8192)
+            var timedOut = false
+            // Polling instead of a blocking read: a background child can hold the pipe open for ever.
+            while (true) {
+                val alive = p.isAlive
+                val ready = stream.available()
+                if (ready > 0) output.add(buf, stream.read(buf, 0, minOf(ready, buf.size)))
+                else if (!alive) break
+                else delay(15)
+                if (System.nanoTime() > end) { timedOut = true; break }
             }
+            finished = !timedOut
+            ShellResult(output.text(), if (timedOut) -1 else p.exitValue(), timedOut)
         } finally {
-            if (p.isAlive) stop(p)
+            if (!finished) stop(p, output.pid)
         }
     }
 
-    private fun stop(p: Process) {
-        p.destroy()
-        if (!p.waitFor(500, TimeUnit.MILLISECONDS)) p.destroyForcibly()
-        // A child that still holds the pipe would keep the reader waiting.
-        runCatching { p.inputStream.close() }
+    private fun stop(p: Process, pid: Int?) {
+        if (setsid != null && pid != null) {
+            runCatching { ProcessBuilder(shell, "-c", "kill -9 -- -$pid").redirectErrorStream(true).start().waitFor(2, TimeUnit.SECONDS) }
+        }
+        p.destroyForcibly()
     }
 
     /** Keeps the start and the end: errors are usually last, and the command's shape is first. */
-    private fun readCapped(p: Process): String {
-        val head = StringBuilder()
-        val tail = ArrayDeque<Char>()
-        var dropped = 0L
-        runCatching {
-            p.inputStream.reader().use { r ->
-                val buf = CharArray(8192)
-                while (true) {
-                    val n = r.read(buf)
-                    if (n < 0) break
-                    for (i in 0 until n) {
-                        if (head.length < HEAD) head.append(buf[i])
-                        else { tail.addLast(buf[i]); if (tail.size > TAIL) { tail.removeFirst(); dropped++ } }
-                    }
-                }
+    private class Capture {
+        private val head = ByteArrayOutputStream()
+        private val tail = ArrayDeque<Byte>()
+        private var dropped = 0L
+        private var first: String? = null
+        val pid get() = first?.toIntOrNull()
+
+        fun add(b: ByteArray, n: Int) {
+            for (i in 0 until n) when {
+                first == null && b[i] == '\n'.code.toByte() -> { first = head.toByteArray().decodeToString().trim(); head.reset() }
+                first == null || head.size() < HEAD -> head.write(b[i].toInt())
+                else -> { tail.addLast(b[i]); if (tail.size > TAIL) { tail.removeFirst(); dropped++ } }
             }
         }
-        val end = tail.joinToString("")
-        return if (dropped > 0) "$head\n... $dropped characters left out ...\n$end" else "$head$end"
+
+        fun text(): String {
+            val a = head.toByteArray()
+            val z = tail.toByteArray()
+            return if (dropped > 0) "${a.decodeToString()}\n... $dropped bytes left out ...\n${z.decodeToString()}" else (a + z).decodeToString()
+        }
     }
 
     private companion object { const val HEAD = 6_000; const val TAIL = 6_000 }

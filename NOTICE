@@ -5,7 +5,7 @@ engine/ builds on Tarkh (https://github.com/RubenTorney/tarkh),
 Copyright (c) 2026 Ruben Torney, AGPL-3.0-or-later. Our changes are in engine/patches.
 The engine runs as its own process; the app talks to it over HTTP on the device.
 
-engine/uncensor-qwen4-35b.dir is derived from the difference between two Apache-2.0 models:
+app/src/main/assets/uncensor-qwen4-35b.dir is derived from the difference between two Apache-2.0 models:
 Qwen/Qwen4-35B-A3B (Alibaba Cloud) and OpenUncensored/Qwen4-35B-A3B-Uncensored.
 
 Model weights are not part of this repository. They are downloaded from their publishers.
