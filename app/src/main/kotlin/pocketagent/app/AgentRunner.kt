@@ -131,7 +131,7 @@ class AgentRunner(private val context: Context, private val parts: Parts) {
                 current = (parts.sessions.get(session.id) ?: current).copy(messages = messages, usage = before + usage)
                 parts.sessions.save(current)
             },
-            hooks = Hooks(plugins.flatMap { it.manifest.hooks }),
+            hooks = Hooks(plugins.flatMap { p -> p.manifest.hooks.map { it to p.dir } }),
             thinking = settings.thinking,
         )
         agent.run(current.messages, Message.user(text)).collect { e ->

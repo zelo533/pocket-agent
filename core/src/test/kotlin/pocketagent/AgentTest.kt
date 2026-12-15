@@ -72,9 +72,9 @@ class AgentTest {
 
     @Test fun aFailingHookBlocksTheCall() {
         val p = Scripted(listOf(listOf(write), listOf(Block.Text("ok"))))
-        go(agent(p, Hooks(listOf(Hook(HookEvent.BeforeTool, "write", "echo nope; exit 1"))), Answer.Once))
+        go(agent(p, Hooks(listOf(Hook(HookEvent.BeforeTool, "write", "echo nope from \$PLUGIN_DIR; exit 1") to dir)), Answer.Once))
         assertFalse(File(dir, "a.txt").exists())
-        assertTrue("nope" in (p.seen[1].messages.last().blocks.single() as Block.ToolResult).content)
+        assertTrue("nope from $dir" in (p.seen[1].messages.last().blocks.single() as Block.ToolResult).content)
     }
 
     @Test fun pluginArgumentsCannotBecomeCommands() = runBlocking {

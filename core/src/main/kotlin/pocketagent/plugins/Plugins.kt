@@ -104,13 +104,14 @@ class PluginTool(private val plugin: Plugin, private val def: ScriptTool) : Tool
     }
 }
 
-class Hooks(private val hooks: List<Hook>) {
+/** Hooks with the folder of the plugin each one came from. */
+class Hooks(private val hooks: List<Pair<Hook, File>>) {
     /** Returns a message when a hook failed: that blocks the call before it, and is shown to the model after it. */
     suspend fun run(event: HookEvent, tool: String, input: JsonObject, output: String?, ctx: ToolContext): String? {
-        for (h in hooks) {
+        for ((h, dir) in hooks) {
             if (h.event != event || (h.tool != "*" && h.tool != tool)) continue
             val payload = buildJsonObject { put("tool", tool); put("input", input); output?.let { put("output", it.take(20_000)) } }
-            val r = ctx.shell.run("export HOOK_JSON=${quote(payload.toString())}\n${h.run}", ctx.workspace, 30_000)
+            val r = ctx.shell.run("export HOOK_JSON=${quote(payload.toString())}\nexport PLUGIN_DIR=${quote(dir.path)}\n${h.run}", ctx.workspace, 30_000)
             if (r.exitCode != 0) return r.output.trim().ifEmpty { "exit code ${r.exitCode}" }
         }
         return null
