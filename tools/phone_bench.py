@@ -7,7 +7,7 @@ Figures are the engine's own timings when it reports them, otherwise wall clock.
 """
 import argparse, json, re, subprocess, sys, time, urllib.request
 
-DIR = "/data/local/tmp/pk"
+DIR = "/data/local/tmp/pocket-agent"
 SPEED = {
     "prose": "Explain in about 120 words why the sky is blue and sunsets are red.",
     "code": "Write a Python function that parses a duration such as '1h30m15s' into seconds, with error handling. Code only.",

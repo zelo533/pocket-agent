@@ -1,0 +1,13 @@
+{
+  "name": "git-notes",
+  "version": "1.0.0",
+  "description": "Commit messages and a daily work log",
+  "tools": [
+    {
+      "name": "log",
+      "description": "Add a line to today's work log",
+      "parameters": { "type": "object", "properties": { "text": { "type": "string", "description": "What was done" } }, "required": ["text"] },
+      "run": "mkdir -p log && printf '%s %s\\n' \"$(date +%H:%M)\" \"$ARG_text\" >> \"log/$(date +%F).md\" && echo Logged."
+    }
+  ]
+}

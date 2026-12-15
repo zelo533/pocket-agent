@@ -116,6 +116,7 @@ class AgentRunner(private val context: Context, private val parts: Parts) {
         }
         change { it.copy(status = if (config.kind == ProviderKind.OnDevice) "Reading" else "Thinking") }
 
+        val before = current.usage
         val agent = Agent(
             provider = provider(config),
             tools = tools,
@@ -125,10 +126,14 @@ class AgentRunner(private val context: Context, private val parts: Parts) {
             rules = { parts.settings.value.rules },
             approve = ::ask,
             remember = { r -> parts.settings.update { it.copy(rules = it.rules + r) } },
+            save = { messages, usage ->
+                // The mode can be changed on screen during a run, so keep the stored one.
+                current = (parts.sessions.get(session.id) ?: current).copy(messages = messages, usage = before + usage)
+                parts.sessions.save(current)
+            },
             hooks = Hooks(plugins.flatMap { it.manifest.hooks }),
             thinking = settings.thinking,
         )
-        val before = current.usage
         agent.run(current.messages, Message.user(text)).collect { e ->
             when (e) {
                 is AgentEvent.Text -> change { it.copy(text = it.text + e.delta, status = "Writing") }
@@ -141,12 +146,7 @@ class AgentRunner(private val context: Context, private val parts: Parts) {
                 }
                 is AgentEvent.Retrying -> change { it.copy(status = "${e.reason} Trying again in ${e.seconds} s") }
                 AgentEvent.Compacting -> change { it.copy(status = "Summarising the conversation") }
-                is AgentEvent.Saved -> {
-                    // The mode can be changed on screen during a run, so keep the stored one.
-                    current = (parts.sessions.get(session.id) ?: current).copy(messages = e.messages, usage = before + e.usage)
-                    parts.sessions.save(current)
-                    change { it.copy(text = "", thinking = "", tools = emptyList()) }
-                }
+                AgentEvent.Saved -> change { it.copy(text = "", thinking = "", tools = emptyList()) }
                 is AgentEvent.Finished -> if (e.stop == Stop.MaxTokens) fail(session.id, "The answer reached its length limit. Send \"continue\" to go on.")
                 is AgentEvent.Failed -> fail(session.id, e.message)
             }

@@ -3,6 +3,10 @@ package pocketagent
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -30,7 +34,8 @@ class AgentTest {
     private val ctx = ToolContext(dir, LocalShell("/bin/sh"))
     private val write = Block.ToolUse("1", "write", buildJsonObject { put("path", "a.txt"); put("content", "hi") })
     private fun agent(p: Provider, hooks: Hooks = Hooks(emptyList()), answer: Answer) =
-        Agent(p, listOf(ReadTool, WriteTool), ctx, "sys", { Mode.Ask }, { emptyList() }, { answer }, {}, hooks)
+        Agent(p, listOf(ReadTool, WriteTool), ctx, "sys", { Mode.Ask }, { emptyList() }, { answer }, {}, { m, _ -> saved = m }, hooks)
+    private var saved: List<Message> = emptyList()
     private fun go(a: Agent) = runBlocking { a.run(emptyList(), Message.user("go")).toList() }
     @AfterTest fun clean() { dir.deleteRecursively() }
 
@@ -40,6 +45,21 @@ class AgentTest {
         assertEquals("hi", File(dir, "a.txt").readText())
         assertIs<Block.ToolResult>(p.seen[1].messages.last().blocks.single())
         assertIs<AgentEvent.Finished>(events.last())
+    }
+
+    @Test fun stoppingInTheMiddleKeepsAValidHistory() = runBlocking {
+        val slow = object : Tool {
+            override val spec = toolSpec("slow", "waits")
+            override fun risk(input: JsonObject, ctx: ToolContext) = Risk.Read
+            override fun title(input: JsonObject) = "slow"
+            override suspend fun run(input: JsonObject, ctx: ToolContext): ToolOutput { delay(60_000); return ToolOutput("late") }
+        }
+        val calls = listOf(Block.ToolUse("1", "slow", JsonObject(emptyMap())), Block.ToolUse("2", "slow", JsonObject(emptyMap())))
+        val a = Agent(Scripted(listOf(calls)), listOf(slow), ctx, "sys", { Mode.Ask }, { emptyList() }, { Answer.Once }, {}, { m, _ -> saved = m })
+        val job = launch(Dispatchers.Default) { a.run(emptyList(), Message.user("go")).collect {} }
+        delay(500); job.cancelAndJoin()
+        assertEquals(3, saved.size)
+        assertEquals(listOf("1", "2"), saved.last().blocks.map { (it as Block.ToolResult).id })
     }
 
     @Test fun aNoReachesTheModelAndNothingIsWritten() {

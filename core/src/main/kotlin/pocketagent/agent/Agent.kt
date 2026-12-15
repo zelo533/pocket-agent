@@ -43,8 +43,8 @@ sealed interface AgentEvent {
     data class ToolFinished(val id: String, val output: ToolOutput) : AgentEvent
     data class Retrying(val reason: String, val seconds: Int) : AgentEvent
     data object Compacting : AgentEvent
-    /** History after each step, to be saved, so a killed app resumes where it was. */
-    data class Saved(val messages: List<Message>, val usage: Usage, val contextTokens: Int) : AgentEvent
+    /** The step is in the history now; what was shown live can be cleared. */
+    data object Saved : AgentEvent
     data class Finished(val stop: Stop) : AgentEvent
     data class Failed(val message: String) : AgentEvent
 }
@@ -58,6 +58,8 @@ class Agent(
     private val rules: () -> List<Rule>,
     private val approve: suspend (Approval) -> Answer,
     private val remember: suspend (Rule) -> Unit,
+    /** Stores the history after each step, also when the person presses Stop in the middle of one. */
+    private val save: suspend (messages: List<Message>, usage: Usage) -> Unit,
     private val hooks: Hooks = Hooks(emptyList()),
     private val thinking: Boolean = false,
     private val maxSteps: Int = 100,
@@ -69,17 +71,25 @@ class Agent(
         val messages = history.toMutableList().also { it += prompt }
         var usage = Usage()
         var contextTokens = estimate(messages)
-        suspend fun save() = send(AgentEvent.Saved(messages.toList(), usage, contextTokens))
-        save()
+        suspend fun store() = withContext(NonCancellable) { save(messages.toList(), usage) }
+        suspend fun saved() { store(); send(AgentEvent.Saved) }
+        saved()
         try {
             repeat(maxSteps) {
                 if (contextTokens > provider.config.contextTokens * COMPACT_AT && messages.size > KEEP_RECENT) {
                     send(AgentEvent.Compacting)
                     compact(messages)
                     contextTokens = estimate(messages)
-                    save()
+                    saved()
                 }
-                val done = request(messages) { send(it) }
+                val partial = StringBuilder()
+                val done = try {
+                    request(messages, partial) { send(it) }
+                } catch (e: CancellationException) {
+                    // Keep what the person already read.
+                    if (partial.isNotBlank()) { messages += Message(Role.Assistant, listOf(Block.Text("$partial\n\n*Stopped.*"))); store() }
+                    throw e
+                }
                 usage += done.usage
                 contextTokens = (done.usage.input + done.usage.output).takeIf { it > 0 } ?: estimate(messages)
                 if (done.message.blocks.isEmpty()) {
@@ -89,7 +99,7 @@ class Agent(
                 messages += done.message
                 val calls = done.message.toolUses
                 if (calls.isEmpty()) {
-                    save()
+                    saved()
                     send(AgentEvent.Finished(done.stop))
                     return@channelFlow
                 }
@@ -104,8 +114,9 @@ class Agent(
                     // Every call needs a result, or the next request is invalid.
                     calls.drop(results.size).forEach { results += Block.ToolResult(it.id, "Stopped by the user.", true) }
                     messages += Message(Role.User, results)
-                    withContext(NonCancellable) { save() }
+                    store()
                 }
+                send(AgentEvent.Saved)
             }
             send(AgentEvent.Failed("Stopped after $maxSteps steps. Send a message to continue."))
         } catch (e: ProviderException) {
@@ -113,7 +124,7 @@ class Agent(
         }
     }
 
-    private suspend fun request(messages: List<Message>, emit: suspend (AgentEvent) -> Unit): StreamEvent.Done {
+    private suspend fun request(messages: List<Message>, partial: StringBuilder, emit: suspend (AgentEvent) -> Unit): StreamEvent.Done {
         val active = if (mode() == Mode.Plan) "$system\n\n$PLAN_NOTE" else system
         val req = Request(active, messages.toList(), tools.map { it.spec }, provider.config.maxOutputTokens, thinking)
         var attempt = 0
@@ -124,7 +135,7 @@ class Agent(
                 provider.stream(req).collect { e ->
                     started = true
                     when (e) {
-                        is StreamEvent.Text -> emit(AgentEvent.Text(e.delta))
+                        is StreamEvent.Text -> { partial.append(e.delta); emit(AgentEvent.Text(e.delta)) }
                         is StreamEvent.Thinking -> emit(AgentEvent.Thinking(e.delta))
                         is StreamEvent.ToolStarted -> emit(AgentEvent.ToolComposing(e.id, e.name))
                         is StreamEvent.Done -> done = e
