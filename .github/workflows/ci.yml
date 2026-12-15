@@ -34,7 +34,7 @@ jobs:
         with: { distribution: temurin, java-version: 21 }
       - uses: gradle/actions/setup-gradle@v6
         with: { gradle-version: "9.9.4" }
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with: { name: engine-arm64, path: app/src/main/jniLibs/arm64-v8a }
       - run: gradle :app:assembleRelease :app:lintRelease --console=plain
       - uses: actions/upload-artifact@v7
