@@ -36,6 +36,21 @@ jobs:
         with: { gradle-version: "9.9.4" }
       - uses: actions/download-artifact@v8
         with: { name: engine-arm64, path: app/src/main/jniLibs/arm64-v8a }
-      - run: gradle :app:assembleRelease :app:lintRelease --console=plain
+      - run: gradle :app:assembleRelease :app:assembleDebug :app:lintRelease --console=plain
       - uses: actions/upload-artifact@v7
-        with: { name: pocket-agent-apk, path: "app/build/outputs/apk/release/*.apk", retention-days: 14 }
+        with: { name: pocket-agent-apk, path: "app/build/outputs/apk/*/*.apk", retention-days: 14 }
+  ui:
+    needs: app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: pocket-agent-apk, path: apk }
+      - name: Let the emulator use the processor directly
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - run: tests/ui/run.sh apk/debug/app-debug.apk
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: screenshots, path: tests/ui/out, retention-days: 14 }

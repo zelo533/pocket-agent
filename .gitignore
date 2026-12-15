@@ -12,3 +12,5 @@ engine/.src/
 engine/out/
 
 app/src/main/jniLibs/
+
+tests/ui/out/

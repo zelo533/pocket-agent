@@ -13,7 +13,6 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {
         // Release keys come from the environment; without them the build is signed with the debug key.
@@ -28,6 +27,8 @@ android {
     }
     buildTypes {
         release {
+            // Debug builds keep all processor types so they also run in an emulator.
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
