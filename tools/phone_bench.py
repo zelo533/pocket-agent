@@ -42,10 +42,10 @@ def spec(t):
 
 
 class Server:
-    def __init__(self, name, flags, port):
+    def __init__(self, name, flags, port, env=""):
         self.name, self.port = name, port
         subprocess.run(["adb", "forward", f"tcp:{port}", f"tcp:{port}"], check=True, capture_output=True)
-        sh(f"cd {DIR}; mkdir -p kv; rm -f server.pid; (setsid nohup ./engine --server --host 127.0.0.1 --port {port} "
+        sh(f"cd {DIR}; mkdir -p kv; rm -f server.pid; (setsid nohup env {env} ./engine --server --host 127.0.0.1 --port {port} "
            f"{flags} > server.log 2>&1 < /dev/null & echo $! > server.pid)")
         t = time.time()
         while time.time() - t < 240:
@@ -92,6 +92,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("name")
     ap.add_argument("flags", help="engine flags, paths relative to the phone folder")
+    ap.add_argument("--env", default="", help="environment for the engine, e.g. A=1 B=2")
+    ap.add_argument("--rounds", type=int, default=1, help="repeat the short answers; the last round is kept")
     ap.add_argument("--port", type=int, default=18777)
     ap.add_argument("--tokens", type=int, default=160)
     ap.add_argument("--long", type=int, default=2000, help="approximate tokens of the long prompt, 0 to skip")
@@ -99,15 +101,16 @@ def main():
     ap.add_argument("--refusals", help="text file, one prompt per line")
     ap.add_argument("--out")
     a = ap.parse_args()
-    s = Server(a.name, a.flags, a.port)
-    res = {"name": a.name, "flags": a.flags, "load_s": round(s.load_s, 1), "mem_before_mib": sh("awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo"),
+    s = Server(a.name, a.flags, a.port, a.env)
+    res = {"name": a.name, "flags": a.flags, "env": a.env, "load_s": round(s.load_s, 1), "mem_before_mib": sh("awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo"),
            "speed": {}, "tools": [], "refusals": []}
     try:
         s.chat([{"role": "user", "content": "Say hi."}], 8)  # warm-up
-        for k, p in SPEED.items():
-            r = s.chat([{"role": "user", "content": p}], a.tokens)
-            res["speed"][k] = {**figures(r), "text": r["choices"][0]["message"].get("content")}
-            print(a.name, k, {x: y for x, y in res["speed"][k].items() if x != "text"}, flush=True)
+        for n in range(a.rounds):
+            for k, p in SPEED.items():
+                r = s.chat([{"role": "user", "content": p}], a.tokens)
+                res["speed"][k] = {**figures(r), "text": r["choices"][0]["message"].get("content")}
+                print(a.name, f"round {n + 1}", k, {x: y for x, y in res["speed"][k].items() if x != "text"}, flush=True)
         if a.long:
             words = " ".join(f"Entry {i}: sensor {i * 37 % 101} reported value {i * 7919 % 9973}." for i in range(a.long // 18))
             r = s.chat([{"role": "user", "content": words + "\nWhat value did the sensor in entry 41 report? Number only."}], 24)
