@@ -152,14 +152,21 @@ private fun ModelsPage() {
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton({ edit = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "http://", "") }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Add a server") }
-        OutlinedButton({ edit = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "https://", "") }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Add an API") }
+        OutlinedButton({ edit = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "", "") }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Add a server") }
+        OutlinedButton({ edit = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "", "") }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Add an API") }
     }
     Section("On this phone")
     OnPhoneModel()
     SwitchRow("Uncensored", "Removes the model's built-in refusals. You are responsible for what you do with the answers.", s.uncensored) { v -> p.settings.update { it.copy(uncensored = v) } }
     SwitchRow("Think before answering", "Better on hard tasks, and much slower on the phone.", s.thinking) { v -> p.settings.update { it.copy(thinking = v) } }
     edit?.let { ProviderSheet(it, known = s.providers.any { x -> x.id == it.id }) { edit = null } }
+}
+
+/** Adds the scheme people leave out: http for home and Tailscale addresses, https for the rest. */
+fun withScheme(address: String): String {
+    val a = address.trim()
+    if (a.isEmpty() || "://" in a) return a
+    return if (isLocal("http://$a")) "http://$a" else "https://$a"
 }
 
 /** True for addresses inside a home network or a private overlay such as Tailscale. */
@@ -181,7 +188,8 @@ fun ProviderSheet(initial: ProviderConfig, known: Boolean, onDone: () -> Unit) {
     var status by remember { mutableStateOf<String?>(null) }
     var names by remember { mutableStateOf<List<String>>(emptyList()) }
     val hasKey = remember { p.settings.key(initial.id) != null }
-    val sendsKeyInClear = m.baseUrl.startsWith("http://") && !isLocal(m.baseUrl) && (key.isNotBlank() || hasKey)
+    val address = withScheme(m.baseUrl)
+    val sendsKeyInClear = address.startsWith("http://") && !isLocal(address) && (key.isNotBlank() || hasKey)
     ModalBottomSheet(onDone, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(horizontal = 20.dp).verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(if (known) "Edit model" else "Add a model", style = MaterialTheme.typography.titleLarge)
@@ -193,13 +201,14 @@ fun ProviderSheet(initial: ProviderConfig, known: Boolean, onDone: () -> Unit) {
                 }
             }
             OutlinedTextField(m.baseUrl, { m = m.copy(baseUrl = it.trim()) }, Modifier.fillMaxWidth(), label = { Text("Address") }, singleLine = true,
+                placeholder = { Text(if (m.kind == ProviderKind.Anthropic) "api.anthropic.com" else "192.168.1.20:8080/v1") },
                 supportingText = { Text(if (m.kind == ProviderKind.Anthropic) "Without /v1" else "Usually ends in /v1") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
             OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (hasKey) "API key (saved)" else "API key, if it needs one") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
                 supportingText = { Text(if (sendsKeyInClear) "This address is not encrypted. Others on the network could read the key." else "Stored encrypted on this phone.") }, isError = sendsKeyInClear)
             OutlinedButton({
                 status = "Connecting"; names = emptyList()
                 scope.launch {
-                    val config = m
+                    val config = m.copy(baseUrl = address)
                     val provider = (if (config.kind == ProviderKind.Anthropic) pocketagent.llm.AnthropicProvider(config, key.ifBlank { p.settings.key(config.id) }) else pocketagent.llm.OpenAiProvider(config, key.ifBlank { p.settings.key(config.id) }))
                     status = try { names = provider.models(); if (names.isEmpty()) "Connected, but it lists no models." else null } catch (e: pocketagent.llm.ProviderException) { e.message } catch (e: IllegalArgumentException) { "This address is not valid." }
                 }
@@ -220,11 +229,11 @@ fun ProviderSheet(initial: ProviderConfig, known: Boolean, onDone: () -> Unit) {
                     onDone()
                 }, Modifier.heightIn(min = 48.dp)) { Text("Remove") }
                 Button({
-                    val saved = m.copy(name = m.name.ifBlank { m.model }, contextTokens = (context.toIntOrNull() ?: 32_768).coerceAtLeast(4_096))
+                    val saved = m.copy(baseUrl = address, name = m.name.ifBlank { m.model }, contextTokens = (context.toIntOrNull() ?: 32_768).coerceAtLeast(4_096))
                     if (key.isNotBlank()) p.settings.setKey(m.id, key)
                     p.settings.update { s -> s.copy(providers = if (known) s.providers.map { if (it.id == m.id) saved else it } else s.providers + saved, providerId = m.id) }
                     onDone()
-                }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = m.model.isNotBlank() && Uri.parse(m.baseUrl).host != null) { Text("Save and use") }
+                }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = m.model.isNotBlank() && Uri.parse(address).host != null) { Text("Save and use") }
             }
         }
     }

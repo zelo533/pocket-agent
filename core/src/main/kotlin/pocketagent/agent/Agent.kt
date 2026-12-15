@@ -74,6 +74,8 @@ class Agent(
         suspend fun store() = withContext(NonCancellable) { save(messages.toList(), usage) }
         suspend fun saved() { store(); send(AgentEvent.Saved) }
         saved()
+        var lastStep: List<String> = emptyList()
+        var sameSteps = 0
         try {
             repeat(maxSteps) {
                 if (contextTokens > provider.config.contextTokens * COMPACT_AT && messages.size > KEEP_RECENT) {
@@ -85,6 +87,11 @@ class Agent(
                 val partial = StringBuilder()
                 val done = try {
                     request(messages, partial) { send(it) }
+                } catch (e: RepeatingException) {
+                    if (partial.isNotBlank()) messages += Message(Role.Assistant, listOf(Block.Text("$partial\n\n*Stopped: the model was repeating itself.*")))
+                    saved()
+                    send(AgentEvent.Failed("The model kept repeating the same words, so it was stopped. Send a message to go on, or ask it differently."))
+                    return@channelFlow
                 } catch (e: CancellationException) {
                     // Keep what the person already read.
                     if (partial.isNotBlank()) { messages += Message(Role.Assistant, listOf(Block.Text("$partial\n\n*Stopped.*"))); store() }
@@ -110,6 +117,14 @@ class Agent(
                         results += Block.ToolResult(call.id, out.text, out.isError)
                         send(AgentEvent.ToolFinished(call.id, out))
                     }
+                    // Same calls with the same results as the step before: the model is going round in circles.
+                    val step = calls.map { "${it.name} ${it.input}" } + results.map { (it as Block.ToolResult).content }
+                    sameSteps = if (step == lastStep) sameSteps + 1 else 0
+                    lastStep = step
+                    if (sameSteps > 0 && results.isNotEmpty()) {
+                        val last = results.removeAt(results.size - 1) as Block.ToolResult
+                        results += last.copy(content = last.content + "\n\n" + SAME_STEP_NOTE)
+                    }
                 } finally {
                     // Every call needs a result, or the next request is invalid.
                     calls.drop(results.size).forEach { results += Block.ToolResult(it.id, "Stopped by the user.", true) }
@@ -117,6 +132,10 @@ class Agent(
                     store()
                 }
                 send(AgentEvent.Saved)
+                if (sameSteps >= MAX_SAME_STEPS) {
+                    send(AgentEvent.Failed("The model kept making the same tool call with the same result, so it was stopped. Send a message to go on."))
+                    return@channelFlow
+                }
             }
             send(AgentEvent.Failed("Stopped after $maxSteps steps. Send a message to continue."))
         } catch (e: ProviderException) {
@@ -130,13 +149,15 @@ class Agent(
         var attempt = 0
         while (true) {
             var started = false
+            val text = LoopWatch()
+            val thought = LoopWatch()
             try {
                 var done: StreamEvent.Done? = null
                 provider.stream(req).collect { e ->
                     started = true
                     when (e) {
-                        is StreamEvent.Text -> { partial.append(e.delta); emit(AgentEvent.Text(e.delta)) }
-                        is StreamEvent.Thinking -> emit(AgentEvent.Thinking(e.delta))
+                        is StreamEvent.Text -> { partial.append(e.delta); emit(AgentEvent.Text(e.delta)); if (text.add(e.delta)) throw RepeatingException() }
+                        is StreamEvent.Thinking -> { emit(AgentEvent.Thinking(e.delta)); if (thought.add(e.delta)) throw RepeatingException() }
                         is StreamEvent.ToolStarted -> emit(AgentEvent.ToolComposing(e.id, e.name))
                         is StreamEvent.Done -> done = e
                     }
@@ -217,6 +238,10 @@ class Agent(
     }
 
     companion object {
+        /** Repeats of the same step in a row: the first ones get a note, this many stop the run. */
+        private const val MAX_SAME_STEPS = 3
+        private const val SAME_STEP_NOTE =
+            "Note: this is the same call and the same result as your last step. Do not repeat it: use the result, try something different, or answer the user."
         private const val COMPACT_AT = 0.8
         private const val KEEP_RECENT = 8
         private const val PLAN_NOTE =
@@ -247,5 +272,30 @@ class Agent(
         }
 
         private val GROUPED = setOf("git", "npm", "pip", "python", "python3", "cargo", "go", "make", "gradle", "node", "pkg", "apt")
+    }
+}
+
+private class RepeatingException : RuntimeException()
+
+/**
+ * Notices a model that is stuck saying the same thing: the last [probe] characters
+ * already appear at least [times] times in the recent text.
+ */
+internal class LoopWatch(private val probe: Int = 80, private val times: Int = 4, private val window: Int = 4000) {
+    private val text = StringBuilder()
+    private var checkedAt = 0
+
+    fun add(delta: String): Boolean {
+        text.append(delta)
+        if (text.length > window * 2) { text.delete(0, text.length - window); checkedAt = 0 }
+        if (text.length < probe * times || text.length - checkedAt < 40) return false
+        checkedAt = text.length
+        val tail = text.substring(text.length - probe)
+        // A line of dashes or a long number is not a loop.
+        if (tail.toSet().size < 12) return false
+        var count = 0
+        var at = text.indexOf(tail)
+        while (at >= 0) { count++; at = text.indexOf(tail, at + probe) }
+        return count >= times
     }
 }

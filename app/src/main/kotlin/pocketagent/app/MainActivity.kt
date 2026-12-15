@@ -144,7 +144,7 @@ private fun Start(onReady: () -> Unit) {
         Button({
             when (place) {
                 0 -> { parts.settings.update { it.copy(providerId = ON_DEVICE.id) }; finish() }
-                1 -> sheet = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "http://", "")
+                1 -> sheet = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.OpenAiCompatible, "", "")
                 else -> sheet = ProviderConfig(UUID.randomUUID().toString(), "", ProviderKind.Anthropic, "https://api.anthropic.com", "", contextTokens = 200_000, maxOutputTokens = 16_000)
             }
         }, Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(24.dp, 12.dp).height(54.dp)) { Text(if (place == 0) "Start" else "Continue", style = MaterialTheme.typography.titleMedium) }

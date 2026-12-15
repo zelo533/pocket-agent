@@ -62,6 +62,57 @@ class AgentTest {
         assertEquals(listOf("1", "2"), saved.last().blocks.map { (it as Block.ToolResult).id })
     }
 
+    @Test fun theSameCallOverAndOverIsStopped() {
+        File(dir, "a.txt").writeText("same")
+        val read = Block.ToolUse("r", "read", buildJsonObject { put("path", "a.txt") })
+        val p = Scripted(List(10) { listOf(read) })
+        val events = go(agent(p, answer = Answer.Once))
+        val failed = assertIs<AgentEvent.Failed>(events.last())
+        assertContains(failed.message, "same tool call")
+        assertEquals(4, p.seen.size)
+        // From the first repeat on, the model is told it is going round in circles.
+        assertContains((p.seen[2].messages.last().blocks.single() as Block.ToolResult).content, "same call and the same result")
+        assertIs<Block.ToolResult>(saved.last().blocks.single())
+    }
+
+    @Test fun aRepeatedCallWithANewResultIsNotALoop() {
+        val read = Block.ToolUse("r", "read", buildJsonObject { put("path", "a.txt") })
+        var n = 0
+        val p = object : Provider {
+            override val config = ProviderConfig("t", "t", ProviderKind.OpenAiCompatible, "http://x", "m")
+            override fun stream(request: Request) = flow {
+                n++
+                File(dir, "a.txt").writeText("version $n")
+                val b = if (n < 6) listOf(read) else listOf(Block.Text("done"))
+                emit(StreamEvent.Done(Message(Role.Assistant, b), if (n < 6) Stop.ToolUse else Stop.EndTurn, Usage()))
+            }
+            override suspend fun models() = listOf("m")
+        }
+        assertIs<AgentEvent.Finished>(go(agent(p, answer = Answer.Once)).last())
+    }
+
+    @Test fun repeatingTextIsCutOff() {
+        val p = object : Provider {
+            override val config = ProviderConfig("t", "t", ProviderKind.OpenAiCompatible, "http://x", "m")
+            override fun stream(request: Request) = flow {
+                emit(StreamEvent.Text("Here is the plan. "))
+                repeat(500) { emit(StreamEvent.Text("I will check the file and then I will check the file again to be sure. ")) }
+                emit(StreamEvent.Done(Message(Role.Assistant, listOf(Block.Text("never"))), Stop.EndTurn, Usage()))
+            }
+            override suspend fun models() = listOf("m")
+        }
+        val events = go(agent(p, answer = Answer.Once))
+        assertContains(assertIs<AgentEvent.Failed>(events.last()).message, "repeating")
+        assertTrue(events.count { it is AgentEvent.Text } < 30)
+        assertContains(saved.last().text, "repeating itself")
+    }
+
+    @Test fun ordinaryTextIsNotALoop() {
+        val w = LoopWatch()
+        val code = (1..200).joinToString("\n") { "    val x$it = compute($it) // ${"=".repeat(90)}" }
+        assertFalse(code.chunked(7).any { w.add(it) })
+    }
+
     @Test fun aNoReachesTheModelAndNothingIsWritten() {
         val p = Scripted(listOf(listOf(write), listOf(Block.Text("ok"))))
         go(agent(p, answer = Answer.No("wrong file")))
