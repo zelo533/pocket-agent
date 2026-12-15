@@ -1,0 +1,37 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { gradle-version: "9.9.4" }
+      - name: Tag must match the app version
+        run: |
+          version=$(sed -nE 's/.*versionName = "(.*)"/\1/p' app/build.gradle.kts)
+          [[ "${GITHUB_REF_NAME%%-*}" == "v$version" ]] || { echo "Tag $GITHUB_REF_NAME, app $version"; exit 1; }
+      - run: engine/build.sh
+      - run: mkdir -p app/src/main/jniLibs && cp -r engine/out app/src/main/jniLibs/arm64-v8a
+      - name: Build and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: pocketagent
+        run: |
+          export KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+          base64 -d <<< "$KEYSTORE_BASE64" > "$KEYSTORE_FILE"
+          gradle :core:test :app:assembleRelease --console=plain
+          rm "$KEYSTORE_FILE"
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          apk="pocket-agent-${GITHUB_REF_NAME#v}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          sha256sum "$apk" > "$apk.sha256"
+          [[ "$GITHUB_REF_NAME" == *-* ]] && pre=--prerelease || pre=
+          gh release create "$GITHUB_REF_NAME" "$apk" "$apk.sha256" --title "$GITHUB_REF_NAME" --notes-file docs/release-notes.md $pre
