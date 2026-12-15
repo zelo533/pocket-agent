@@ -72,8 +72,20 @@ class Server:
             body["tools"] = [spec(t) for t in tools]
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
                                      json.dumps(body).encode(), {"Content-Type": "application/json"})
-        t = time.time()
-        r = json.load(urllib.request.urlopen(req, timeout=900))
+        for attempt in range(3):
+            t = time.time()
+            try:
+                r = json.load(urllib.request.urlopen(req, timeout=900))
+                break
+            except OSError:
+                # A loose cable drops the adb forward while the engine keeps running.
+                if attempt == 2:
+                    raise
+                subprocess.run(["adb", "wait-for-device"], timeout=120)
+                subprocess.run(["adb", "forward", f"tcp:{self.port}", f"tcp:{self.port}"], capture_output=True)
+                if not self.alive():
+                    raise RuntimeError("the engine stopped:\n" + sh(f"tail -15 {DIR}/server.log"))
+                time.sleep(5)
         r["wall_s"] = time.time() - t
         return r
 
