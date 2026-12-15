@@ -1,0 +1,262 @@
+From 5edc8b00115ac16f40b0ebfa03afa52f6016e567 Mon Sep 17 00:00:00 2001
+From: zelo533 <9645042+zelo533@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:19:08 -0500
+Subject: [PATCH] Add run-time output direction for Qwen4 block outputs
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ quanta_core/inkling2.hpp         |  2 +
+ quanta_core/main.cpp             | 10 ++++
+ quanta_core/output_direction.hpp | 97 ++++++++++++++++++++++++++++++++
+ quanta_core/qwen4exp.hpp         | 34 +++++++++++
+ 4 files changed, 143 insertions(+)
+ create mode 100644 quanta_core/output_direction.hpp
+
+diff --git a/quanta_core/inkling2.hpp b/quanta_core/inkling2.hpp
+index befd0e2..c4d5ab9 100644
+--- a/quanta_core/inkling2.hpp
++++ b/quanta_core/inkling2.hpp
+@@ -770,6 +770,8 @@ struct EngineOptions {
+     std::string compute_mode = "auto"; // Tarkh v2.0.0 phase-split compute: cpu | hybrid | auto
+     bool vk_fp32 = true;            // Exact Vulkan DP4A/FP32 prefill shaders (default ON; opt-in FP16 via TARKH_VK_FP16=1)
+     bool vk_decode = false;         // Explicit force-on (--vk-decode): 1-Submit Full-40L Vulkan 1.2 BDA+DP4A GPU Decode
++    std::string output_direction;   // Pocket Agent: PKDIR001 low-rank edit of block outputs (Qwen4)
++    float output_direction_scale = 1.0f;
+     bool vk_decode_auto = false;    // Tarkh v2.1 Sprint-5A: Zero-Opt-In Law #3 auto Vulkan decode (probe + 2ms canary)
+     bool vk_decode_disable = false; // Explicit force-off (--no-vk-decode or TARKH_NO_VK=1)
+ #if defined(__ANDROID__)
+diff --git a/quanta_core/main.cpp b/quanta_core/main.cpp
+index 7f32c48..45268fd 100644
+--- a/quanta_core/main.cpp
++++ b/quanta_core/main.cpp
+@@ -880,6 +880,8 @@ int main(int argc, char ** argv) {
+         else if (a == "--vk-fp32") { opts.vk_fp32 = true; }
+         else if (a == "--vk-decode") { opts.vk_decode = true; opts.vk_decode_auto = false; opts.vk_decode_disable = false; }
+         else if (a == "--no-vk-decode") { opts.vk_decode = false; opts.vk_decode_auto = false; opts.vk_decode_disable = true; }
++        else if (a == "--output-direction" && i + 1 < argc) opts.output_direction = argv[++i];
++        else if (a == "--output-direction-scale" && i + 1 < argc) opts.output_direction_scale = static_cast<float>(std::atof(argv[++i]));
+         else if (a == "--bench-report") { bench_report = true; }
+         else if (a == "--cpu-duty-pct" && i + 1 < argc) { opts.cpu_duty_pct = std::clamp(std::atoi(argv[++i]), 30, 100); cpu_duty_set = true; }
+         else if (a == "--thermal-cap-c" && i + 1 < argc) { opts.thermal_cap_c = std::max(0.0f, static_cast<float>(std::atof(argv[++i]))); }
+@@ -1325,6 +1327,14 @@ int main(int argc, char ** argv) {
+                 return cc;
+             };
+ 
++            if (!opts.output_direction.empty()) {
++                if (!is_qwen4_tarkh) {
++                    std::fprintf(stderr, "error: --output-direction supports Qwen4 .tarkh models only\n");
++                    return 2;
++                }
++                // The GPU decode path keeps block outputs on the device, outside the hook.
++                opts.vk_decode = false; opts.vk_decode_auto = false; opts.vk_decode_disable = true;
++            }
+             if (is_qwen4_tarkh) {
+                 // Parse optional --lora <path.gguf> without modifying arg parsing outside this block
+                 std::string tarkh_lora_path;
+diff --git a/quanta_core/output_direction.hpp b/quanta_core/output_direction.hpp
+new file mode 100644
+index 0000000..bb044e6
+--- /dev/null
++++ b/quanta_core/output_direction.hpp
+@@ -0,0 +1,97 @@
++// Pocket Agent: run-time low-rank edit of block outputs.
++// SPDX-License-Identifier: AGPL-3.0-or-later
++//
++// Some published model edits change every writer of the residual stream on a layer as
++//     W' = W - c * B * B^T * W        (B: H x r, orthonormal)
++// A block's output y is linear in those writers, so  y' = y - c * B * (B^T * y)
++// gives the same result on weights that are already quantized.
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++namespace qc {
++
++class OutputDirection {
++public:
++    bool load(const std::string & path, int n_layer, int hidden, std::string & err) {
++        FILE * f = std::fopen(path.c_str(), "rb");
++        if (!f) { err = "cannot open " + path; return false; }
++        char magic[8];
++        uint32_t h[3];
++        bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "PKDIR001", 8) == 0 &&
++                  std::fread(h, 4, 3, f) == 3;
++        if (!ok) err = "not a PKDIR001 file";
++        else if (static_cast<int>(h[0]) != hidden) { ok = false; err = "hidden size does not match the model"; }
++        else if (h[1] == 0 || h[1] > 16) { ok = false; err = "bad rank"; }
++        if (ok) {
++            H_ = hidden; R_ = static_cast<int>(h[1]);
++            layers_.assign(static_cast<size_t>(n_layer), Layer{});
++            for (uint32_t i = 0; ok && i < h[2]; ++i) {
++                uint32_t l = 0; float c = 0.0f;
++                std::vector<float> b(static_cast<size_t>(H_) * R_);
++                ok = std::fread(&l, 4, 1, f) == 1 && std::fread(&c, 4, 1, f) == 1 &&
++                     std::fread(b.data(), 4, b.size(), f) == b.size() && l < static_cast<uint32_t>(n_layer);
++                if (ok) layers_[l] = Layer{c, std::move(b)};
++                else err = "truncated file or bad layer index";
++            }
++        }
++        std::fclose(f);
++        if (!ok) layers_.clear();
++        return ok;
++    }
++
++    void set_scale(float s) { scale_ = s; }
++    bool enabled() const { return !layers_.empty(); }
++    bool has(int l) const { return enabled() && !layers_[static_cast<size_t>(l)].b.empty(); }
++
++    void apply(int l, float * __restrict y) const {
++        const Layer & ly = layers_[static_cast<size_t>(l)];
++        for (int r = 0; r < R_; ++r) {
++            // The basis is orthonormal, so one direction at a time equals all at once.
++            const float * __restrict b = ly.b.data() + static_cast<size_t>(r) * H_;
++            axpy(y, b, -scale_ * ly.c * dot(y, b));
++        }
++    }
++
++private:
++    struct Layer { float c = 0.0f; std::vector<float> b; };
++
++    float dot(const float * __restrict x, const float * __restrict y) const {
++        int i = 0; float s = 0.0f;
++#if defined(__ARM_NEON)
++        float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
++        for (; i + 16 <= H_; i += 16) {
++            a0 = vfmaq_f32(a0, vld1q_f32(x + i), vld1q_f32(y + i));
++            a1 = vfmaq_f32(a1, vld1q_f32(x + i + 4), vld1q_f32(y + i + 4));
++            a2 = vfmaq_f32(a2, vld1q_f32(x + i + 8), vld1q_f32(y + i + 8));
++            a3 = vfmaq_f32(a3, vld1q_f32(x + i + 12), vld1q_f32(y + i + 12));
++        }
++        s = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
++#endif
++        for (; i < H_; ++i) s += x[i] * y[i];
++        return s;
++    }
++    void axpy(float * __restrict y, const float * __restrict x, float a) const {
++        int i = 0;
++#if defined(__ARM_NEON)
++        const float32x4_t va = vdupq_n_f32(a);
++        for (; i + 8 <= H_; i += 8) {
++            vst1q_f32(y + i, vfmaq_f32(vld1q_f32(y + i), va, vld1q_f32(x + i)));
++            vst1q_f32(y + i + 4, vfmaq_f32(vld1q_f32(y + i + 4), va, vld1q_f32(x + i + 4)));
++        }
++#endif
++        for (; i < H_; ++i) y[i] += a * x[i];
++    }
++
++    int H_ = 0, R_ = 0;
++    float scale_ = 1.0f;
++    std::vector<Layer> layers_;
++};
++
++} // namespace qc
+diff --git a/quanta_core/qwen4exp.hpp b/quanta_core/qwen4exp.hpp
+index ac12c5e..b2f43e8 100644
+--- a/quanta_core/qwen4exp.hpp
++++ b/quanta_core/qwen4exp.hpp
+@@ -18,6 +18,7 @@
+ #include "kv_disk_cache.hpp"
+ #include "kv_store.hpp"
+ #include "mflash_kv.hpp"
++#include "output_direction.hpp"
+ #include "pool.hpp"
+ #include "prompt_lookup.hpp"
+ #include "quanta_expert_pool.hpp"
+@@ -2178,6 +2179,7 @@ public:
+ 
+         tarkh_file_.open(model_path, verify_hashes);
+         kv_disk_compute_model_fingerprint(model_path, model_file_size_, model_fingerprint_);
++        load_output_direction();
+         tarkh_file_bytes_ = static_cast<uint64_t>(tarkh_file_.file_size());
+         qc::read_host_meminfo_mib(mem_total_at_load_mib_, mem_avail_at_load_mib_);
+         const qc::QuantaPoolMemInfo qpool_mem_at_load = qc::read_quanta_pool_mem_info();
+@@ -2438,6 +2440,7 @@ public:
+     int n_full_attn_layers() const { return static_cast<int>(kv_caches_.size()); }
+     bool has_dense_lora() const { return dense_lora_count_ > 0; }
+     int dense_lora_count() const { return dense_lora_count_; }
++    bool output_direction_active() const { return out_dir_.enabled(); }
+     size_t dense_lora_bytes() const { return dense_lora_bytes_; }
+     bool set_hot_head_tarkh(const std::vector<int32_t> & shortlist, float tau = -1.0f,
+                            int stage1_n = 16384, int max_total = 32768) {
+@@ -4237,6 +4240,7 @@ public:
+             }
+             prof_.attn_core_ms += std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+ 
++            if (out_dir_.has(l)) out_dir_.apply(l, block_out_.data());
+             // Attention Hyper-Connection combine
+             hc_combine_inplace(res_hc_.data(), block_out_.data(), attn_inj);
+ 
+@@ -4260,6 +4264,7 @@ public:
+                 run_moe_step(l, ly, cur_.data(), block_out_.data(), next_pf_l);
+             }
+ 
++            if (out_dir_.has(l)) out_dir_.apply(l, block_out_.data());
+             // MoE Hyper-Connection combine
+             hc_combine_inplace(res_hc_.data(), block_out_.data(), ffn_inj);
+             if (df2_n_taps_ > 0 && !df2_tap_block_input_ && df2_tap_slot_[l] >= 0) {
+@@ -4715,6 +4720,7 @@ private:
+                 } else {
+                     run_full_attn_batch(l, ly, B, cur_b, out_b, mrope_pos ? (mrope_pos + b0) : nullptr, (b0 + B == n_tokens));
+                 }
++                apply_output_direction_batch(l, B, out_b);
+ 
+                 auto th1 = pdet ? PClk::now() : PClk::time_point{};
+                 // MoE HC pre-mix (in tarkh_mode_, fuse hc_combine_inplace into do_norm_inj_q -> -40 barriers/rd & L1D-hot res_b!)
+@@ -4739,6 +4745,7 @@ private:
+                 // Token-Sorted Grouped MoE GEMM + Async Adreno 750 Shared Expert Co-Execution!
+                 if (tarkh_mode_) run_moe_batch_tarkh(l, ly, B, cur_b, out_b, is_last_prefill_chunk);
+                 else            run_moe_batch_grouped(l, ly, B, cur_b, out_b);
++                apply_output_direction_batch(l, B, out_b);
+ 
+                 const bool want_post_tap = (df2_n_taps_ > 0 && !df2_tap_block_input_ && df2_tap_slot_[l] >= 0);
+                 if (tarkh_mode_ && l + 1 < cfg_.n_layer) {
+@@ -5277,6 +5284,7 @@ private:
+     }
+     uint64_t model_file_size_ = 0;
+     uint64_t model_fingerprint_ = 0;
++    OutputDirection out_dir_;
+     std::vector<uint32_t> qsa_packed_;
+     std::vector<int> qsa_sel_blocks_;
+     std::vector<std::vector<int>> b_qsa_sel_;
+@@ -15988,6 +15996,32 @@ private:
+         return ka;
+     }
+ 
++    void load_output_direction() {
++        if (opts_.output_direction.empty()) return;
++        std::string err;
++        if (!out_dir_.load(opts_.output_direction, cfg_.n_layer, cfg_.n_embd, err)) {
++            throw std::runtime_error("output direction: " + err);
++        }
++        out_dir_.set_scale(opts_.output_direction_scale);
++        // Saved KV states depend on the edit, so they must not be shared with the unedited model.
++        uint64_t size = 0, fp = 0;
++        kv_disk_compute_model_fingerprint(opts_.output_direction, size, fp);
++        uint32_t sb = 0;
++        std::memcpy(&sb, &opts_.output_direction_scale, 4);
++        model_fingerprint_ = (model_fingerprint_ ^ fp ^ sb) * 1099511628211ull;
++        std::fprintf(stderr, "[pocket] output direction on, scale %.2f\n", opts_.output_direction_scale);
++    }
++
++    void apply_output_direction_batch(int l, int B, float * out_b) {
++        if (!out_dir_.has(l)) return;
++        const int H = cfg_.n_embd;
++        auto run = [&](int t0, int t1) {
++            for (int t = t0; t < t1; ++t) out_dir_.apply(l, out_b + static_cast<size_t>(t) * H);
++        };
++        if (B >= 64) pool_->parallel_steal(B, 8, run);
++        else run(0, B);
++    }
++
+     void run_moe_step_tarkh(int l, const Qwen4Layer & ly, const float * x, float * out) {
+         const int H = cfg_.n_embd;
+         if (!ly.f_has_moe) {
+-- 
+2.56.1
+

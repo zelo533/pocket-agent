@@ -1,0 +1,9 @@
+.direction-cache/
+__pycache__/
+build/
+.gradle/
+local.properties
+*.apk
+*.keystore
+*.tarkh
+*.pack
